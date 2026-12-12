@@ -1,0 +1,6 @@
+settings.json
+.agent-memory/
+.agent-backups/
+__pycache__/
+*.pyc
+.agent-debug.log
