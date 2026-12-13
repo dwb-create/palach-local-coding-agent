@@ -9,6 +9,24 @@ The interface is Russian by default in the main repository; this copy ships
 with English as the default language. Both languages are fully supported and
 can be switched at any time (menu item 7 or the `/lang` chat command).
 
+## What it looks like
+
+```
+> make a snake game in a game folder
+
+. create_dir game
+. write_file game/snake.py
++ import pygame
++ ...
+File created: game/snake.py. Backup saved.
+
+Snake lives in game/snake.py — run it with: python game/snake.py
+```
+
+Every write shows a diff and asks before applying (unless auto-approval is
+on), keeps a backup, and can be reverted with `/undo`. The model itself runs
+on your machine through Ollama — a 3B coder model is enough.
+
 ## Requirements
 
 - Windows with Python 3.10 or newer
