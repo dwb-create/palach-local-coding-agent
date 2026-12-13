@@ -740,6 +740,17 @@ class SettingsMenuTests(unittest.TestCase):
         self.assertEqual("local/test:latest", agent.load_settings()["sandbox_image"])
         self.assertFalse(agent.valid_sandbox_image("--privileged"))
 
+    def test_chat_verbosity_setting_is_saved(self):
+        self.assertEqual("progress", agent.load_settings()["verbosity"])
+        with patch("builtins.input", side_effect=["7", "3", "0"]), redirect_stdout(io.StringIO()):
+            agent.advanced_settings(self.settings)
+        self.assertEqual("quiet", agent.load_settings()["verbosity"])
+
+    def test_invalid_verbosity_falls_back_to_default(self):
+        agent.SETTINGS_PATH.write_text('{"verbosity": "loud"}', encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual("progress", agent.load_settings()["verbosity"])
+
     def test_chat_uses_selected_model_and_options(self):
         self.settings.update(model="other:latest", context=4096, temperature=0.7, keep_alive="5m")
         payload = agent.chat([], self.settings, dry_run=True)
@@ -827,6 +838,50 @@ class AgentLoopTests(unittest.TestCase):
         result = agent.normalize_tool_call(message)
         self.assertEqual("", result["content"])
         self.assertEqual("read_file", result["tool_calls"][0]["function"]["name"])
+
+    def drive_turn(self, responses, verbosity):
+        settings = agent.DEFAULT_SETTINGS.copy()
+        settings.update(auto_approve=True, verbosity=verbosity)
+        with tempfile.TemporaryDirectory() as root:
+            project = agent.ProjectTools(root, auto_approve=True, verbosity=verbosity)
+            messages = [{"role": "system", "content": "base"}, {"role": "user", "content": "задача"}]
+            output = io.StringIO()
+            with patch("agent.chat", side_effect=responses), redirect_stdout(output):
+                agent.run_turn(messages, project, settings)
+            return output.getvalue()
+
+    def write_call_responses(self):
+        return [
+            {"role": "assistant", "tool_calls": [{"function": {
+                "name": "write_file", "arguments": {"path": "a.txt", "content": "x"}}}]},
+            {"role": "assistant", "content": "Готово."},
+        ]
+
+    def test_progress_verbosity_shows_calls_not_results(self):
+        text = self.drive_turn(self.write_call_responses(), "progress")
+        self.assertIn(". write_file", text)
+        self.assertIn("Готово.", text)
+        self.assertEqual(1, text.count("Думаю"))
+        self.assertNotIn("Файл записан", text)
+        self.assertNotIn("Предлагаемое изменение", text)
+
+    def test_quiet_verbosity_keeps_only_answer_and_errors(self):
+        responses = [
+            {"role": "assistant", "tool_calls": [{"function": {
+                "name": "read_file", "arguments": {"path": "missing.txt"}}}]},
+            {"role": "assistant", "content": "Файла нет."},
+        ]
+        text = self.drive_turn(responses, "quiet")
+        self.assertNotIn(". read_file", text)
+        self.assertNotIn("Думаю", text)
+        self.assertIn("! Ошибка", text)
+        self.assertIn("Файла нет.", text)
+
+    def test_full_verbosity_keeps_result_detail(self):
+        text = self.drive_turn(self.write_call_responses(), "full")
+        self.assertIn("* Файл записан", text)
+        self.assertIn("Предлагаемое изменение", text)
+        self.assertEqual(2, text.count("Думаю"))
 
     def test_tool_call_with_extra_model_text_is_normalized(self):
         message = {"role": "assistant", "content": '{"name":"read_file","arguments":{"path":"x.txt"}}\n```python\nhello\n```'}

@@ -88,6 +88,12 @@ per-step drafts and raw tool calls — is appended to
 `.agent-reasoning/<project>.log`, and `/reason` opens that file in a separate
 console window that follows new lines live.
 
+How much the agent prints while it works is a setting (menu item 5, then 7):
+**full** shows every diff, result and thinking step; **progress** (the default)
+shows one "Thinking..." line, a short `. tool` label per call and errors only;
+**quiet** shows just the final answer plus confirmations. Errors are always
+visible, and the reasoning window always gets everything.
+
 While the model works, a short "Thinking..." line is shown. The first answer
 after a cold start can take one to three minutes while the model loads into
 memory. If the server stops sending data, the agent aborts the request with a
@@ -106,8 +112,8 @@ added to the system prompt of every new conversation. The folder is listed in
 
 `settings.json` is created next to `agent.py` on first run and stores the
 project path, model, context size, step limit, temperature, auto-approval,
-sandbox image, how long the model stays in memory, and the language. It is
-also gitignored because it contains your local paths.
+sandbox image, how long the model stays in memory, chat verbosity, and the
+language. It is also gitignored because it contains your local paths.
 
 ## Safety
 

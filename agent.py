@@ -44,6 +44,9 @@ KEEP_ALIVE_TEXTS_RU = ["30 минут (стандарт)", "1 час — быс�
                        "5 минут", "0 — выгружать после ответа"]
 KEEP_ALIVE_TEXTS_EN = ["30 minutes (standard)", "1 hour — faster answers, more memory",
                        "5 minutes", "0 — unload after each answer"]
+VERBOSITY_VALUES = ("full", "progress", "quiet")
+VERBOSITY_TEXTS_RU = ["полный — видно всё", "прогресс — вызовы и ошибки (стандарт)", "тихо — только ответ"]
+VERBOSITY_TEXTS_EN = ["full — everything is shown", "progress — calls and errors only (standard)", "quiet — only the answer"]
 DEFAULT_SETTINGS = {
     "project": "",
     "model": "qwen2.5-coder:3b",
@@ -53,6 +56,7 @@ DEFAULT_SETTINGS = {
     "auto_approve": False,
     "sandbox_image": "python:3.11-slim",
     "keep_alive": "30m",
+    "verbosity": "progress",
     "language": "en",
 }
 RECOMMENDED_MODELS = [
@@ -419,6 +423,7 @@ def load_settings():
         "auto_approve": lambda value: type(value) is bool,
         "sandbox_image": valid_sandbox_image,
         "keep_alive": lambda value: value in KEEP_ALIVE_VALUES,
+        "verbosity": lambda value: value in VERBOSITY_VALUES,
     }
     for key, check in checks.items():
         if key in data and check(data[key]):
@@ -617,6 +622,10 @@ def advanced_settings(settings):
         alive = tr(KEEP_ALIVE_TEXTS_RU[KEEP_ALIVE_VALUES.index(settings["keep_alive"])],
                    KEEP_ALIVE_TEXTS_EN[KEEP_ALIVE_VALUES.index(settings["keep_alive"])])
         say(tr(f"  6. Держать модель в памяти: {alive}", f"  6. Keep model loaded: {alive}"))
+        verb = settings.get("verbosity", "progress")
+        verb_index = VERBOSITY_VALUES.index(verb) if verb in VERBOSITY_VALUES else 1
+        say(tr(f"  7. Подробность чата: {VERBOSITY_TEXTS_RU[verb_index]}",
+               f"  7. Chat verbosity: {VERBOSITY_TEXTS_EN[verb_index]}"))
         say(tr("  0. Назад", "  0. Back"))
         choice = ask(tr("Выбор: ", "Choice: ")).strip()
         if choice == "0" or not choice:
@@ -671,6 +680,14 @@ def advanced_settings(settings):
                                   list(zip(KEEP_ALIVE_VALUES, [tr(ru, en) for ru, en in
                                                                zip(KEEP_ALIVE_TEXTS_RU, KEEP_ALIVE_TEXTS_EN)])))
             key = "keep_alive"
+        elif choice == "7":
+            value = choose_preset(tr("Сколько агент пишет в чат, пока работает. Всё равно всё пишется "
+                                     "в окно размышлений (/reason).",
+                                     "How much the agent writes to the chat while working. Everything still "
+                                     "goes to the reasoning window (/reason)."),
+                                  list(zip(VERBOSITY_VALUES, [tr(ru, en) for ru, en in
+                                                              zip(VERBOSITY_TEXTS_RU, VERBOSITY_TEXTS_EN)])))
+            key = "verbosity"
         else:
             say(tr("Нет такого пункта.", "Invalid choice."))
             continue
@@ -680,7 +697,8 @@ def advanced_settings(settings):
 
 
 class ProjectTools:
-    def __init__(self, root, auto_approve=False, sandbox_image=DEFAULT_SETTINGS["sandbox_image"], memory_file=None):
+    def __init__(self, root, auto_approve=False, sandbox_image=DEFAULT_SETTINGS["sandbox_image"], memory_file=None,
+                 verbosity="full"):
         self.root = Path(root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError(tr("Путь к проекту должен быть папкой.", "The project path must be a directory."))
@@ -688,6 +706,7 @@ class ProjectTools:
             raise ValueError(tr("Неверное имя Docker-образа.", "Invalid Docker image name."))
         self.auto_approve = auto_approve
         self.sandbox_image = sandbox_image
+        self.verbosity = verbosity if verbosity in VERBOSITY_VALUES else "progress"
         self.memory_file = Path(memory_file) if memory_file is not None else memory_file_for(self.root)
         self.reasoning_file = REASONING_ROOT / f"{project_digest(self.root)}.log"
         self.changed_files = 0
@@ -879,14 +898,15 @@ class ProjectTools:
             tofile=path,
         )
         diff = "".join(line if line.endswith("\n") else line + "\n" for line in diff_lines)
-        say(tr("\nПредлагаемое изменение:", "\nProposed change:"))
-        print(display(diff[:MAX_TOOL_OUTPUT]) if diff else tr(f"Создать пустой файл: {display(path)}",
-                                                               f"Create empty file: {display(path)}"), flush=True)
-        if len(diff) > MAX_TOOL_OUTPUT:
-            say(tr("[Предпросмотр сокращён.]", "[Preview truncated.]"))
+        if not self.auto_approve or self.verbosity == "full":
+            say(tr("\nПредлагаемое изменение:", "\nProposed change:"))
+            print(display(diff[:MAX_TOOL_OUTPUT]) if diff else tr(f"Создать пустой файл: {display(path)}",
+                                                                   f"Create empty file: {display(path)}"), flush=True)
+            if len(diff) > MAX_TOOL_OUTPUT:
+                say(tr("[Предпросмотр сокращён.]", "[Preview truncated.]"))
         if not self.auto_approve and not confirm(tr("Применить изменение?", "Apply the change?")):
             return tr("Пользователь отклонил изменение; файл не записан.", "User rejected the change; file not written.")
-        if self.auto_approve:
+        if self.auto_approve and self.verbosity == "full":
             say(tr("Режим без подтверждений: изменение применяется автоматически.",
                    "Auto-approval: the change is being applied automatically."))
         if self.resolve(path) != target:
@@ -1504,9 +1524,15 @@ def run_turn(messages, project, settings, redraw=None):
     asked_plain = False
     corrected = False
     bad_calls = 0
+    verbosity = settings.get("verbosity", "progress")
+    if verbosity not in VERBOSITY_VALUES:
+        verbosity = "progress"
+    thinking_shown = False
     for _ in range(settings["steps"]):
         project.log_reasoning(f"\n===== {time.strftime('%H:%M:%S')} шаг =====\n")
-        say(style(tr("Думаю", "Thinking"), "dim") + "...", )
+        if verbosity == "full" or (verbosity == "progress" and not thinking_shown):
+            say(style(tr("Думаю", "Thinking"), "dim") + "...", )
+            thinking_shown = True
         if greeting:
             message = normalize_tool_call(chat(messages, settings, allow_tools=False))
             if message.get("tool_calls"):
@@ -1578,7 +1604,8 @@ def run_turn(messages, project, settings, redraw=None):
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError:
                     arguments = None
-            say(tool_label(name, arguments))
+            if verbosity != "quiet":
+                say(tool_label(name, arguments))
             args_text = json.dumps(arguments, ensure_ascii=False, default=str) if isinstance(arguments, dict) else str(arguments)
             project.log_reasoning(f">> {name} {clip(args_text, MAX_TOOL_OUTPUT)}\n")
             result = str(project.execute(name, arguments))
@@ -1586,10 +1613,11 @@ def run_turn(messages, project, settings, redraw=None):
             messages.append({"role": "tool", "tool_name": name, "content": result})
             first, _, rest = result.partition("\n")
             failed = first.startswith(("Ошибка", "Error", "Доступ", "Access"))
-            print(style((("! " if failed else "* ") + clip(display(first), 72)), "red" if failed else "green"),
-                  flush=True)
-            if rest.strip():
-                report("\n".join(rest.split("\n")[:4]) + ("\n..." if rest.count("\n") > 3 else ""))
+            if verbosity == "full" or failed:
+                print(style((("! " if failed else "* ") + clip(display(first), 72)), "red" if failed else "green"),
+                      flush=True)
+                if rest.strip() and verbosity == "full":
+                    report("\n".join(rest.split("\n")[:4]) + ("\n..." if rest.count("\n") > 3 else ""))
         refresh_system_prompt(messages, project, settings)
         if repeated:
             print(style(tr("! Такой вызов уже выполнялся в этом ответе — дальше отвечаю без инструментов.",
@@ -1611,13 +1639,16 @@ def build_messages(project, settings):
 def status_lines(settings):
     project = display(settings["project"]) if settings["project"] else tr("не выбрана", "not selected")
     mode = tr("без подтверждений", "auto-approval") if settings["auto_approve"] else tr("с подтверждением", "confirm")
+    verb = settings.get("verbosity", "progress")
+    verb_short = {"full": tr("полно", "full"), "quiet": tr("тихо", "quiet")}.get(verb, tr("прогресс", "progress"))
     return [
         tr(f"Проект: {clip(project, 52)}", f"Project: {clip(project, 52)}"),
         tr(f"Модель: {display(settings['model'])} | контекст {settings['context']} | шагов {settings['steps']} | "
            f"t {settings['temperature']}",
            f"Model: {display(settings['model'])} | context {settings['context']} | steps {settings['steps']} | "
            f"t {settings['temperature']}"),
-        tr(f"Режим: {mode} | язык {LANGUAGE.upper()}", f"Mode: {mode} | language {LANGUAGE.upper()}"),
+        tr(f"Режим: {mode} | чат {verb_short} | язык {LANGUAGE.upper()}",
+           f"Mode: {mode} | chat {verb_short} | language {LANGUAGE.upper()}"),
     ]
 
 
@@ -1668,7 +1699,8 @@ def chat_session(settings):
     if not settings["project"]:
         say(tr("\nСначала выбери папку проекта в меню.", "\nFirst select a project folder in the menu."))
         return False
-    project = ProjectTools(settings["project"], auto_approve=settings["auto_approve"], sandbox_image=settings["sandbox_image"])
+    project = ProjectTools(settings["project"], auto_approve=settings["auto_approve"],
+                           sandbox_image=settings["sandbox_image"], verbosity=settings.get("verbosity", "progress"))
     say(tr("Проверяю сервер Ollama и модель...", "Checking the Ollama server and the model..."))
     installed = ensure_ollama().get("models", [])
     if not any(item.get("name") == settings["model"] for item in installed):
@@ -1743,7 +1775,8 @@ def chat_session(settings):
             choose_project(settings)
             if settings["project"]:
                 project = ProjectTools(settings["project"], auto_approve=settings["auto_approve"],
-                                       sandbox_image=settings["sandbox_image"])
+                                       sandbox_image=settings["sandbox_image"],
+                                       verbosity=settings.get("verbosity", "progress"))
                 messages = build_messages(project, settings)
             continue
         if prompt.casefold() == "/lang":
