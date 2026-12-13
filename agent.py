@@ -34,6 +34,7 @@ else:
 SETTINGS_PATH = APP_HOME / "settings.json"
 BACKUP_ROOT = APP_HOME / ".agent-backups"
 MEMORY_ROOT = APP_HOME / ".agent-memory"
+REASONING_ROOT = APP_HOME / ".agent-reasoning"
 DEBUG_LOG = APP_HOME / ".agent-debug.log"
 MEMORY_LIMIT = 200
 MEMORY_CHARS = 400
@@ -85,9 +86,12 @@ def system_prompt(language):
     return SYSTEM_PROMPT
 
 
+def project_digest(root):
+    return hashlib.sha256(str(Path(root).resolve()).casefold().encode("utf-8")).hexdigest()
+
+
 def memory_file_for(root):
-    digest = hashlib.sha256(str(Path(root).resolve()).casefold().encode("utf-8")).hexdigest()
-    return MEMORY_ROOT / f"{digest}.json"
+    return MEMORY_ROOT / f"{project_digest(root)}.json"
 
 
 def memory_load(path):
@@ -685,6 +689,8 @@ class ProjectTools:
         self.auto_approve = auto_approve
         self.sandbox_image = sandbox_image
         self.memory_file = Path(memory_file) if memory_file is not None else memory_file_for(self.root)
+        self.reasoning_file = REASONING_ROOT / f"{project_digest(self.root)}.log"
+        self.changed_files = 0
         self.read_files = {}
 
     def resolve(self, path):
@@ -913,6 +919,7 @@ class ProjectTools:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
         self.read_files.pop(target, None)
+        self.changed_files += 1
         return tr(f"Файл записан: {path}. Резервная копия сохранена.",
                   f"File written: {path}. Backup saved.")
 
@@ -1214,6 +1221,14 @@ class ProjectTools:
     def memory_append(self, text):
         return memory_append(self.memory_file, text)
 
+    def log_reasoning(self, text):
+        try:
+            self.reasoning_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.reasoning_file.open("a", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            pass
+
     def execute(self, name, arguments):
         methods = {
             "list_files": self.list_files,
@@ -1275,62 +1290,21 @@ def stream_events(request):
         yield item
 
 
-class StreamView:
-    """Shows the streamed answer but keeps tool-call JSON out of the terminal."""
+def preview_line(text):
+    """One dim rolling line so the terminal feels alive while reasoning stays out of the chat."""
+    if not sys.stdout.isatty():
+        return
+    lines = text.strip().splitlines()
+    tail = lines[-1][:60] if lines else ""
+    sys.stdout.write("\r\x1b[2K" + style(("… " + tail) if tail else "…", "dim"))
+    sys.stdout.flush()
 
-    def __init__(self):
-        self.buffer = ""
-        self.label = False
-        self.hiding = False
 
-    def gate(self):
-        head = self.buffer.lstrip()
-        if self.hiding or not head:
-            return "wait"
-        if len(head) > 600 or head[0] != "{":
-            return "text"
-        try:
-            _, end = json.JSONDecoder().raw_decode(head)
-        except ValueError:
-            return "wait"
-        return "call" if decode_call(head, 0) is not None else "text"
-
-    def add(self, part):
-        if not self.hiding:
-            self.buffer += part
-            self.pump()
-
-    def pump(self):
-        while self.buffer and not self.hiding:
-            state = self.gate()
-            if state == "call":
-                head = self.buffer.lstrip()
-                _, end = json.JSONDecoder().raw_decode(head)
-                rest = head[end:].lstrip()
-                self.buffer = rest
-                if not rest:
-                    self.hiding = True
-                continue
-            if state == "wait":
-                return
-            if "\n" in self.buffer:
-                line, _, self.buffer = self.buffer.partition("\n")
-                self.emit(line)
-            else:
-                return
-
-    def finish(self):
-        self.pump()
-        if self.buffer.strip() and not self.hiding:
-            text, self.buffer = self.buffer.rstrip(), ""
-            self.emit(text)
-
-    def emit(self, text):
-        if not self.label:
-            print(flush=True)
-            agent_label()
-            self.label = True
-        report(text)
+def preview_clear():
+    if not sys.stdout.isatty():
+        return
+    sys.stdout.write("\r\x1b[2K")
+    sys.stdout.flush()
 
 
 def chat(messages, settings, allow_tools=True, dry_run=False):
@@ -1351,51 +1325,53 @@ def chat(messages, settings, allow_tools=True, dry_run=False):
     )
     role = "assistant"
     accumulated = ""
-    view = StreamView()
+    last_preview = 0
     message = None
     started = time.monotonic()
     idle = 0
     events = 0
     debug_log(f"chat: start model={settings['model']} messages={len(messages)}")
-    for line in stream_events(request):
-        if not line.strip():
-            continue
-        events += 1
-        event = json.loads(line)
-        chunk = event.get("message") or {}
-        role = chunk.get("role") or role
-        if chunk.get("tool_calls"):
-            debug_log(f"chat: tool call +{time.monotonic() - started:.1f}s")
-            message = {"role": role, "content": accumulated + (chunk.get("content") or ""),
-                       "tool_calls": chunk["tool_calls"]}
-            break
-        part = chunk.get("content") or ""
-        if not part and event.get("done"):
-            break
-        if part:
-            idle = 0
-            if events == 1:
-                debug_log(f"chat: first content +{time.monotonic() - started:.1f}s")
-        else:
-            idle += 1
-            if idle > 60:
-                debug_log(f"chat: {idle} empty events in a row")
-                raise RuntimeError(tr("Ollama присылает пустые события подряд. Перезапустите сервер Ollama и повторите запрос.",
-                                      "Ollama keeps sending empty events. Restart the Ollama server and repeat the request."))
-        if time.monotonic() - started > TURN_DEADLINE_SECONDS:
-            debug_log("chat: deadline reached")
-            raise RuntimeError(tr("Модель не ответила за десять минут. Проверьте Ollama и повторите запрос.",
-                                  "The model did not answer within ten minutes. Check Ollama and repeat the request."))
-        accumulated += part
-        view.add(part)
-        if event.get("done"):
-            break
-    view.finish()
+    try:
+        for line in stream_events(request):
+            if not line.strip():
+                continue
+            events += 1
+            event = json.loads(line)
+            chunk = event.get("message") or {}
+            role = chunk.get("role") or role
+            if chunk.get("tool_calls"):
+                debug_log(f"chat: tool call +{time.monotonic() - started:.1f}s")
+                message = {"role": role, "content": accumulated + (chunk.get("content") or ""),
+                           "tool_calls": chunk["tool_calls"]}
+                break
+            part = chunk.get("content") or ""
+            if not part and event.get("done"):
+                break
+            if part:
+                idle = 0
+                if events == 1:
+                    debug_log(f"chat: first content +{time.monotonic() - started:.1f}s")
+            else:
+                idle += 1
+                if idle > 60:
+                    debug_log(f"chat: {idle} empty events in a row")
+                    raise RuntimeError(tr("Ollama присылает пустые события подряд. Перезапустите сервер Ollama и повторите запрос.",
+                                          "Ollama keeps sending empty events. Restart the Ollama server and repeat the request."))
+            if time.monotonic() - started > TURN_DEADLINE_SECONDS:
+                debug_log("chat: deadline reached")
+                raise RuntimeError(tr("Модель не ответила за десять минут. Проверьте Ollama и повторите запрос.",
+                                      "The model did not answer within ten minutes. Check Ollama and repeat the request."))
+            accumulated += part
+            if len(accumulated) - last_preview >= 60:
+                last_preview = len(accumulated)
+                preview_line(accumulated)
+            if event.get("done"):
+                break
+    finally:
+        preview_clear()
     debug_log(f"chat: end events={events} +{time.monotonic() - started:.1f}s")
     if message is None:
         message = {"role": role, "content": accumulated}
-    if view.label:
-        message["streamed"] = True
     return message
 
 
@@ -1472,9 +1448,21 @@ def wants_file_change(messages):
         "create", "write a file", "save the file", "change", "fix", "implement", "add ", "реализ"))
 
 
+def claims_done(content):
+    """Words the model uses when it says the change is already applied."""
+    low = content.casefold()
+    return any(word in low for word in (
+        "готово", "обнов", "измен", "создал", "создано", "записал", "записано", "исправ",
+        "добав", "сделал", "сделано", "удал", "реализ", "запустил",
+        "done", "updated", "changed", "created", "written", "fixed", "added", "implemented", "removed"))
+
+
 def run_turn(messages, project, settings, redraw=None):
     project.read_files.clear()
+    project.changed_files = 0
     refresh_system_prompt(messages, project, settings)
+    project.log_reasoning(f"\n##### {time.strftime('%H:%M:%S')} запрос: "
+                          f"{clip(str(messages[-1].get('content', '')), 300)}\n")
     greeting = messages[-1]["content"].strip().casefold().strip(" .,!?:;…") in {
         "привет", "приветик", "здравствуй", "здравствуйте", "здорова", "хай",
         "доброе утро", "добрый день", "добрый вечер", "hello", "hi",
@@ -1483,6 +1471,7 @@ def run_turn(messages, project, settings, redraw=None):
     asked_plain = False
     corrected = False
     for _ in range(settings["steps"]):
+        project.log_reasoning(f"\n===== {time.strftime('%H:%M:%S')} шаг =====\n")
         say(style(tr("Думаю", "Thinking"), "dim") + "...", )
         if greeting:
             message = normalize_tool_call(chat(messages, settings, allow_tools=False))
@@ -1495,27 +1484,33 @@ def run_turn(messages, project, settings, redraw=None):
         debug_log("turn: chat returned")
         messages.append(message)
         content = message.get("content", "")
-        if content and not message.get("streamed"):
-            print(flush=True)
-            agent_label()
-            report(content)
+        if content.strip():
+            project.log_reasoning(content + "\n")
         calls = message.get("tool_calls") or []
         if not calls:
             if not content:
                 say(tr("\nМодель не сформировала ответ. Попробуй переформулировать задачу или введи /clear.",
                        "\nThe model did not produce a response. Try rephrasing the task or enter /clear."))
                 return
-            if not asked_plain and wants_file_change(messages) and "```" in content:
-                print(style(tr("! Модель выдала код текстом вместо создания файла — прошу её применить изменение через инструмент.",
-                               "! The model printed code instead of changing a file — asking it to apply the change with a tool."),
+            print(flush=True)
+            agent_label()
+            report(content)
+            if not asked_plain and wants_file_change(messages) and not corrected and (
+                    "```" in content or (project.changed_files == 0 and claims_done(content))):
+                print(style(tr("! Модель описала изменение, но не применила его через инструмент — прошу применить.",
+                               "! The model described the change but did not apply it with a tool — asking it to do so."),
                            "yellow"), flush=True)
                 messages.append({"role": "user", "content": tr(
-                    "Ты выдал код текстом, но файл в проекте не изменил. Создай или измени файл инструментом write_file "
-                    "или edit_file с этим кодом, и только потом кратко ответь.",
-                    "You printed code but did not change any project file. Use the write_file or edit_file tool with this "
-                    "code to apply the change, then answer briefly.")})
+                    "Файл в проекте не изменился. Примени это изменение инструментом write_file или edit_file "
+                    "или создай папку через create_dir, и только потом кратко ответь.",
+                    "No project file actually changed. Apply the change with the write_file or edit_file tool, "
+                    "or create the folder with create_dir, then answer briefly.")})
                 corrected = True
                 continue
+            if corrected and project.changed_files == 0:
+                print(style(tr("! Файлы в проекте так и не изменились — выше только текст модели.",
+                               "! The project files were not changed — the text above is only the model's description."),
+                           "yellow"), flush=True)
             return
         signature = json.dumps(
             [[call.get("function", {}).get("name"), call.get("function", {}).get("arguments")] for call in calls],
@@ -1533,6 +1528,7 @@ def run_turn(messages, project, settings, redraw=None):
                     arguments = None
             say(tool_label(name, arguments))
             result = str(project.execute(name, arguments))
+            project.log_reasoning(f"\n[{name}] {clip(result, 2000)}\n")
             messages.append({"role": "tool", "tool_name": name, "content": result})
             first, _, rest = result.partition("\n")
             failed = first.startswith(("Ошибка", "Error", "Доступ", "Access"))
@@ -1571,6 +1567,49 @@ def status_lines(settings):
     ]
 
 
+def open_reasoning_window(path):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.touch()
+        if os.name == "nt":
+            if getattr(sys, "frozen", False):
+                command = [sys.executable, "--tail-reason", str(path)]
+            else:
+                command = [sys.executable, str(Path(sys.argv[0]).resolve()), "--tail-reason", str(path)]
+            subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        else:
+            opener = "open" if sys.platform == "darwin" else "xdg-open"
+            subprocess.Popen([opener, str(path)])
+        say(tr("Открыл окно размышлений — новые строки появляются в нём сами.",
+               "Opened the reasoning window — new lines appear in it on their own."))
+    except (OSError, ValueError) as error:
+        say(tr(f"! Не удалось открыть окно: {error}. Файл: {path}",
+               f"! Could not open the window: {error}. File: {path}"))
+
+
+def tail_reason(path):
+    enable_styles()
+    say(style(tr("Окно размышлений агента. Ctrl+C — закрыть.", "Agent reasoning window. Press Ctrl+C to close."),
+              "dim"), )
+    try:
+        with Path(path).open("r", encoding="utf-8", errors="replace") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 4000))
+            print(handle.read(), end="", flush=True)
+            while True:
+                chunk = handle.read()
+                if chunk:
+                    print(chunk, end="", flush=True)
+                else:
+                    time.sleep(0.4)
+    except OSError:
+        say(tr("Файл размышлений ещё не создан.", "The reasoning file does not exist yet."))
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def chat_session(settings):
     if not settings["project"]:
         say(tr("\nСначала выбери папку проекта в меню.", "\nFirst select a project folder in the menu."))
@@ -1585,9 +1624,9 @@ def chat_session(settings):
     validate_model(settings["model"])
     print(frame(style(tr("PALACH", "PALACH"), "bold", "cyan"), status_lines(settings)), flush=True)
     say(tr("Команды: /help — список, /menu — меню, /clear — новый диалог, /undo — отмена правки, "
-           "/redraw — обновить экран, /exit — выход.",
+           "/reason — размышления, /redraw — обновить экран, /exit — выход.",
            "Commands: /help — list, /menu — menu, /clear — new conversation, /undo — undo last edit, "
-           "/redraw — refresh screen, /exit — exit."))
+           "/reason — reasoning window, /redraw — refresh screen, /exit — exit."))
     say(tr("Первый ответ может ждать одну-три минуты, пока модель загружается в память.",
            "The first answer may take one to three minutes while the model loads into memory."))
     if settings["auto_approve"]:
@@ -1638,8 +1677,8 @@ def chat_session(settings):
             print(frame(style(tr("Команды диалога", "Chat commands"), "bold", "cyan"), [
                 "/help, /status, /redraw, /menu, /clear, /undo, /exit",
                 "/model | /project | /lang | /auto",
-                tr("/remember <текст> | /memory | /forget",
-                   "/remember <text> | /memory | /forget"),
+                tr("/remember <текст> | /memory | /forget | /reason",
+                   "/remember <text> | /memory | /forget | /reason"),
             ]), flush=True)
             continue
         if prompt.casefold() == "/model":
@@ -1665,6 +1704,9 @@ def chat_session(settings):
         if prompt.casefold() == "/memory":
             say(project.memory_read() if memory_load(project.memory_file)
                 else tr("Память пуста.", "Memory is empty."))
+            continue
+        if prompt.casefold() == "/reason":
+            open_reasoning_window(project.reasoning_file)
             continue
         if prompt.casefold() == "/forget":
             if confirm(tr("Удалить все записи памяти этого проекта?", "Delete all memory notes of this project?")):
@@ -1780,6 +1822,8 @@ def main():
 
 def entry():
     try:
+        if len(sys.argv) > 2 and sys.argv[1] == "--tail-reason":
+            return tail_reason(sys.argv[2])
         return main()
     except KeyboardInterrupt:
         say(tr("\nДо свидания!", "\nGoodbye!"))

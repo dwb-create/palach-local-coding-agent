@@ -1,6 +1,7 @@
 settings.json
 .agent-memory/
 .agent-backups/
+.agent-reasoning/
 __pycache__/
 *.pyc
 .agent-debug.log

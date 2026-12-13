@@ -744,6 +744,9 @@ class AgentLoopTests(unittest.TestCase):
         memory = patch("agent.MEMORY_ROOT", Path(self.backups.name) / "memory")
         memory.start()
         self.addCleanup(memory.stop)
+        reasoning = patch("agent.REASONING_ROOT", Path(self.backups.name) / "reasoning")
+        reasoning.start()
+        self.addCleanup(reasoning.stop)
 
     def test_empty_model_response_is_reported(self):
         with tempfile.TemporaryDirectory() as root:
@@ -1084,6 +1087,9 @@ class UiAndMemoryTests(unittest.TestCase):
         settings = patch("agent.SETTINGS_PATH", self.root / "settings.json")
         settings.start()
         self.addCleanup(settings.stop)
+        reasoning = patch("agent.REASONING_ROOT", self.root / "reasoning")
+        reasoning.start()
+        self.addCleanup(reasoning.stop)
         self.memory_dir = self.root / "memory"
         self.project_dir = self.root / "project"
         self.project_dir.mkdir()
@@ -1236,15 +1242,15 @@ class UiAndMemoryTests(unittest.TestCase):
             message = agent.chat([], agent.DEFAULT_SETTINGS.copy())
         return message, output.getvalue()
 
-    def test_stream_chunks_join_and_stop_at_done(self):
+    def test_stream_chunks_join_without_printing(self):
         message, text = self.stream_chat([
             self.event("при"),
             self.event("вет\nвто"),
             self.event("ра", done=True),
         ])
         self.assertEqual("привет\nвтора", message["content"])
-        self.assertTrue(message["streamed"])
-        self.assertEqual("привет\nвтора", text.replace("Агент:", "").strip())
+        self.assertNotIn("привет", text)
+        self.assertNotIn("Агент:", text)
 
     def test_stream_tool_call_is_not_printed_as_text(self):
         calls = [{"function": {"name": "memory_read", "arguments": {}}}]
@@ -1262,11 +1268,11 @@ class UiAndMemoryTests(unittest.TestCase):
         self.assertEqual("", normalized["content"])
         self.assertEqual([{"function": {"name": "memory_read", "arguments": {}}}], normalized["tool_calls"])
 
-    def test_plain_prose_still_prints(self):
+    def test_plain_prose_is_not_printed_live(self):
         message, text = self.stream_chat([self.event("Обычный ответ без вызова", done=True)])
-        self.assertIn("Агент:", text)
-        self.assertIn("Обычный ответ без вызова", text)
-        self.assertTrue(message["streamed"])
+        self.assertEqual("Обычный ответ без вызова", message["content"])
+        self.assertNotIn("Обычный ответ", text)
+        self.assertNotIn("Агент:", text)
 
     def test_json_call_split_into_tiny_chunks_stays_hidden(self):
         payload = json.dumps({"name": "memory_read", "arguments": {}})
@@ -1278,14 +1284,14 @@ class UiAndMemoryTests(unittest.TestCase):
         self.assertEqual(payload, message["content"])
         self.assertTrue(agent.normalize_tool_call(message).get("tool_calls"))
 
-    def test_prose_before_a_call_prints_only_the_prose(self):
+    def test_prose_before_a_call_is_not_printed(self):
         payload = json.dumps({"name": "memory_read", "arguments": {}})
         message, text = self.stream_chat([
             self.event("Сейчас посмотрю заметки.\n"),
             self.event(payload[:9]),
             self.event(payload[9:], done=True),
         ])
-        self.assertIn("Сейчас посмотрю заметки.", text)
+        self.assertNotIn("Сейчас посмотрю", text)
         self.assertNotIn('"name"', text)
         self.assertIn(payload, message["content"])
 
@@ -1296,7 +1302,7 @@ class UiAndMemoryTests(unittest.TestCase):
         settings["steps"] = 6
         calls = []
 
-        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False):
+        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False, reasoning=None):
             calls.append(allow_tools)
             if not allow_tools:
                 return {"role": "assistant", "content": "Вот что нашёл."}
@@ -1323,7 +1329,7 @@ class UiAndMemoryTests(unittest.TestCase):
         settings["auto_approve"] = True
         calls = []
 
-        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False):
+        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False, reasoning=None):
             calls.append(allow_tools)
             if len(calls) == 1:
                 return dict(code_message)
@@ -1344,13 +1350,80 @@ class UiAndMemoryTests(unittest.TestCase):
         self.assertIn("инструмент", text)
         self.assertIn("Файл создан.", text)
 
+    def test_claimed_update_without_tool_is_corrected(self):
+        claim = {"role": "assistant", "content": "Готово, я обновил app.py."}
+        tool_message = {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "write_file", "arguments": {"path": "app.py", "content": "print(2)\n"}}}]}
+        final = {"role": "assistant", "content": "Файл обновлён."}
+        settings = agent.DEFAULT_SETTINGS.copy()
+        settings["steps"] = 6
+        settings["auto_approve"] = True
+        responses = []
+
+        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False, reasoning=None):
+            responses.append(dict(messages[-1]))
+            return [claim, tool_message, final][len(responses) - 1]
+
+        with tempfile.TemporaryDirectory() as root:
+            project = agent.ProjectTools(root, auto_approve=True)
+            messages = [{"role": "system", "content": "base"},
+                        {"role": "user", "content": "измени app.py на print(2)"}]
+            output = io.StringIO()
+            with patch("agent.chat", side_effect=fake_chat), redirect_stdout(output):
+                agent.run_turn(messages, project, settings)
+                self.assertEqual("print(2)\n", (Path(root) / "app.py").read_text(encoding="utf-8"))
+            text = output.getvalue()
+        self.assertIn("не применила", text)
+        self.assertIn("Файл обновлён.", text)
+
+    def test_claimed_update_warns_when_correction_fails(self):
+        claim = {"role": "assistant", "content": "Готово, файл изменён."}
+        settings = agent.DEFAULT_SETTINGS.copy()
+        settings["steps"] = 6
+        calls = []
+
+        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False, reasoning=None):
+            calls.append(allow_tools)
+            return dict(claim)
+
+        with tempfile.TemporaryDirectory() as root:
+            project = agent.ProjectTools(root, auto_approve=True)
+            messages = [{"role": "system", "content": "base"},
+                        {"role": "user", "content": "создай файл app.py"}]
+            output = io.StringIO()
+            with patch("agent.chat", side_effect=fake_chat), redirect_stdout(output):
+                agent.run_turn(messages, project, settings)
+                self.assertFalse((Path(root) / "app.py").exists())
+            text = output.getvalue()
+        self.assertEqual([True, True], calls)
+        self.assertIn("так и не изменились", text)
+
+    def test_intermediate_narration_stays_out_of_chat(self):
+        narrated = {"role": "assistant", "content": "Сейчас всё обдумаю и исправлю.",
+                    "tool_calls": [{"function": {"name": "memory_read", "arguments": {}}}]}
+        final = {"role": "assistant", "content": "Итоговый ответ."}
+        settings = agent.DEFAULT_SETTINGS.copy()
+        settings["steps"] = 6
+        with tempfile.TemporaryDirectory() as root:
+            project = agent.ProjectTools(root)
+            messages = [{"role": "system", "content": "base"}, {"role": "user", "content": "сколько заметок?"}]
+            output = io.StringIO()
+            with patch("agent.chat", side_effect=[narrated, final]), redirect_stdout(output):
+                agent.run_turn(messages, project, settings)
+            text = output.getvalue()
+            self.assertNotIn("Сейчас всё обдумаю", text)
+            self.assertIn("Итоговый ответ.", text)
+            log = project.reasoning_file.read_text(encoding="utf-8")
+            self.assertIn("Сейчас всё обдумаю и исправлю.", log)
+            self.assertIn("[memory_read]", log)
+
     def test_showing_code_on_request_stays_in_chat(self):
         code_message = {"role": "assistant", "content": "Вот код:\n```python\nprint(1)\n```"}
         settings = agent.DEFAULT_SETTINGS.copy()
         settings["steps"] = 6
         calls = []
 
-        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False):
+        def fake_chat(messages, current_settings, allow_tools=True, dry_run=False, reasoning=None):
             calls.append(allow_tools)
             return dict(code_message)
 
@@ -1468,14 +1541,15 @@ class UiAndMemoryTests(unittest.TestCase):
     def test_colored_label_is_not_escaped_to_text(self):
         events = [json.dumps({"message": {"role": "assistant", "content": "ответ"}, "done": True}).encode() + b"\n"]
         output = io.StringIO()
+        project = agent.ProjectTools(self.project_dir)
+        messages = [{"role": "user", "content": "Привет"}]
         with patch("agent.OPENER") as opener, patch("agent.STYLES_ON", True), redirect_stdout(output):
-            opener.open.return_value = UiAndMemoryTests.Stream(events)
-            message = agent.chat([], agent.DEFAULT_SETTINGS.copy())
+            opener.open.return_value = self.Stream(events)
+            agent.run_turn(messages, project, agent.DEFAULT_SETTINGS.copy())
         text = output.getvalue()
         self.assertIn("\x1b[1;36mАгент:\x1b[0m", text)
         self.assertNotIn("\\x1b", text)
         self.assertIn("ответ", text)
-        self.assertTrue(message["streamed"])
 
     @unittest.skipIf(agent.ctypes is None, "Windows console modes")
     def test_console_quick_edit_is_disabled_at_startup(self):

@@ -80,7 +80,13 @@ Commands inside the chat:
 /lang     change language        /auto     toggle auto-approval
 /memory   show saved notes       /remember <text>  save a note
 /forget   delete all notes       /exit     leave the chat
+/reason   reasoning window
 ```
+
+The chat shows only the agent's final words. Its internal narration — the
+per-step drafts and raw tool calls — is appended to
+`.agent-reasoning/<project>.log`, and `/reason` opens that file in a separate
+console window that follows new lines live.
 
 While the model works, a short "Thinking..." line is shown. The first answer
 after a cold start can take one to three minutes while the model loads into
