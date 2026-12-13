@@ -45,8 +45,8 @@ After each menu action the screen is cleaned and you return to the menu.
 ## Chat
 
 Type a task in plain language. The agent can list files, read files, search,
-edit and create files, and run commands. Every file edit is backed up locally
-before it is applied, and the diff is shown in the terminal.
+edit and create files, create folders, and run commands. Every file edit is
+backed up locally before it is applied, and the diff is shown in the terminal.
 
 If you ask to create or change a file and the model answers with a code block
 instead of calling a tool, the agent notices and asks the model to apply the

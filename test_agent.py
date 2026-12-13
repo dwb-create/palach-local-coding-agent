@@ -492,6 +492,29 @@ class BackupAndSandboxTests(unittest.TestCase):
             tools.undo_last_change()
         self.assertEqual("before", path.read_text(encoding="utf-8"))
 
+    def test_create_dir_makes_folder_in_auto_mode(self):
+        tools = agent.ProjectTools(self.root, auto_approve=True)
+        with patch("builtins.input", side_effect=AssertionError("Unexpected confirmation")), redirect_stdout(io.StringIO()):
+            result = tools.execute("create_dir", {"path": "game/assets"})
+        self.assertIn("Папка создана", result)
+        self.assertTrue((self.root / "game" / "assets").is_dir())
+
+    def test_create_dir_asks_and_can_be_denied(self):
+        with patch("builtins.input", return_value="нет"), redirect_stdout(io.StringIO()):
+            result = self.tools.execute("create_dir", {"path": "game"})
+        self.assertIn("отклонил", result)
+        self.assertFalse((self.root / "game").exists())
+        with patch("builtins.input", return_value="да"), redirect_stdout(io.StringIO()):
+            result = self.tools.execute("create_dir", {"path": "game"})
+        self.assertIn("Папка создана", result)
+        self.assertTrue((self.root / "game").is_dir())
+
+    def test_write_file_empty_without_extension_points_to_create_dir(self):
+        with patch("builtins.input", side_effect=AssertionError("Must not ask")), redirect_stdout(io.StringIO()):
+            result = self.tools.execute("write_file", {"path": "game", "content": ""})
+        self.assertIn("create_dir", result)
+        self.assertFalse((self.root / "game").exists())
+
     def test_auto_mode_never_runs_host_command_without_docker(self):
         tools = agent.ProjectTools(self.root, auto_approve=True)
         with patch("agent.shutil.which", return_value=None), patch("agent.subprocess.run") as run:
