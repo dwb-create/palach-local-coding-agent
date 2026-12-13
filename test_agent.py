@@ -1480,6 +1480,41 @@ class UiAndMemoryTests(unittest.TestCase):
         )
         self.assertEqual("memory_read", message["tool_calls"][0]["function"]["name"])
 
+    def test_call_with_broken_escapes_is_repaired(self):
+        content = ('{"name": "edit_file", "arguments": {"path": "a.py", "old_text": "x", '
+                   '"new_text": "re.sub(\\d, s, t)"}}')
+        message = agent.normalize_tool_call({"role": "assistant", "content": content})
+        call = message["tool_calls"][0]["function"]
+        self.assertEqual("edit_file", call["name"])
+        self.assertEqual("re.sub(\\d, s, t)", call["arguments"]["new_text"])
+
+    def test_call_with_extra_model_keys_is_normalized(self):
+        message = agent.normalize_tool_call(
+            {"role": "assistant",
+             "content": '{"id": 3, "name": "read_file", "arguments": {"path": "a.txt"}, "type": "tool_call"}'}
+        )
+        self.assertEqual({"name": "read_file", "arguments": {"path": "a.txt"}},
+                         message["tool_calls"][0]["function"])
+
+    def test_unparsable_call_text_never_printed_as_answer(self):
+        broken = ('{"name": "edit_file", "arguments": {"path": "a.py", "old_text": "a", '
+                  '"new_text": "b "c" ')
+        responses = [
+            {"role": "assistant", "content": broken},
+            {"role": "assistant", "content": "Файл обновлён."},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            project = agent.ProjectTools(root)
+            messages = [{"role": "system", "content": "base"}, {"role": "user", "content": "обнови a.py"}]
+            output = io.StringIO()
+            with patch("agent.chat", side_effect=responses), redirect_stdout(output):
+                agent.run_turn(messages, project, agent.DEFAULT_SETTINGS.copy())
+            text = output.getvalue()
+            self.assertNotIn('"arguments"', text)
+            self.assertIn("не смог его разобрать", text)
+            self.assertIn("Файл обновлён.", text)
+            self.assertIn('"arguments"', project.reasoning_file.read_text(encoding="utf-8"))
+
     def test_menu_renders_frames(self):
         output = io.StringIO()
         with patch("builtins.input", side_effect=["0"]), redirect_stdout(output):

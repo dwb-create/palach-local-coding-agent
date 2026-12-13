@@ -1375,22 +1375,39 @@ def chat(messages, settings, allow_tools=True, dry_run=False):
     return message
 
 
+TOOL_SCHEMAS = {item["function"]["name"]: item["function"]["parameters"] for item in TOOLS}
+TOOL_NAMES = set(TOOL_SCHEMAS)
+BAD_ESCAPE = re.compile(r'\\(?!["\\/bfnrtu])')
+
+
+def repair_json_escapes(text):
+    text = text.replace("\\'", "'")
+    return BAD_ESCAPE.sub(r"\\\\", text)
+
+
 def decode_call(content, start):
-    try:
-        call, end = json.JSONDecoder().raw_decode(content[start:])
-    except (ValueError, TypeError):
-        return None
-    if end < len(content[start:]) and not content[start:][end].isspace():
-        return None
-    if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
-        return None
-    schema = {item["function"]["name"]: item["function"]["parameters"] for item in TOOLS}
-    name = call.get("name")
-    arguments = call.get("arguments")
-    if (not isinstance(name, str) or name not in schema or not isinstance(arguments, dict)
-            or any(key not in arguments for key in schema[name].get("required") or [])):
-        return None
-    return call
+    for chunk in (content[start:], repair_json_escapes(content[start:])):
+        try:
+            call, end = json.JSONDecoder().raw_decode(chunk)
+        except (ValueError, TypeError):
+            continue
+        if end < len(chunk) and not chunk[end].isspace():
+            continue
+        if not isinstance(call, dict):
+            continue
+        name = call.get("name") or call.get("tool")
+        arguments = call.get("arguments", call.get("parameters", call.get("args")))
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except (ValueError, TypeError):
+                continue
+        if not isinstance(name, str) or name not in TOOL_SCHEMAS or not isinstance(arguments, dict):
+            continue
+        if any(key not in arguments for key in TOOL_SCHEMAS[name].get("required") or []):
+            continue
+        return {"name": name, "arguments": arguments}
+    return None
 
 
 def normalize_tool_call(message):
@@ -1408,6 +1425,18 @@ def normalize_tool_call(message):
     normalized["content"] = ""
     normalized["tool_calls"] = [{"function": call}]
     return normalized
+
+
+def looks_like_tool_call(content):
+    """True when the text is clearly a tool call whose JSON is too broken to parse."""
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    if not text.startswith("{") or '"arguments"' not in text:
+        return False
+    if '"name"' not in text and '"tool"' not in text:
+        return False
+    return any(f'"{name}"' in text for name in TOOL_NAMES)
 
 
 def refresh_system_prompt(messages, project, settings):
@@ -1470,6 +1499,7 @@ def run_turn(messages, project, settings, redraw=None):
     last_calls = None
     asked_plain = False
     corrected = False
+    bad_calls = 0
     for _ in range(settings["steps"]):
         project.log_reasoning(f"\n===== {time.strftime('%H:%M:%S')} шаг =====\n")
         say(style(tr("Думаю", "Thinking"), "dim") + "...", )
@@ -1492,6 +1522,24 @@ def run_turn(messages, project, settings, redraw=None):
                 say(tr("\nМодель не сформировала ответ. Попробуй переформулировать задачу или введи /clear.",
                        "\nThe model did not produce a response. Try rephrasing the task or enter /clear."))
                 return
+            if looks_like_tool_call(content):
+                bad_calls += 1
+                if bad_calls > 2:
+                    say(tr("\nМодель не смогла корректно вызвать инструмент. Попробуй переформулировать задачу.",
+                           "\nThe model could not issue the tool call correctly. Try rephrasing the task."))
+                    return
+                print(style(tr("! Модель передала вызов инструмента текстом, и я не смог его разобрать — прошу повторить.",
+                               "! The model sent a tool call as text and I could not parse it — asking it to retry."),
+                           "yellow"), flush=True)
+                messages.append({"role": "user", "content": tr(
+                    "Твой предыдущий ответ был JSON-вызовом инструмента, но он повреждён: проверь, что все кавычки "
+                    "и обратные слеши внутри строк экранированы. Не печатай JSON в ответе — повтори вызов через "
+                    "механизм инструментов, а потом кратко ответь.",
+                    "Your previous answer was a tool-call JSON, but it is broken: make sure every quote and "
+                    "backslash inside strings is escaped. Do not print JSON in the answer — reissue the call "
+                    "through the tool mechanism, then answer briefly.")})
+                corrected = True
+                continue
             print(flush=True)
             agent_label()
             report(content)
