@@ -22,6 +22,14 @@ if os.name == "nt":
 else:
     ctypes = None
 
+# A redirected console (palach.exe > log.txt, pipes) encodes output with the Windows
+# ANSI codepage, which cannot represent every character a project file may contain.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(errors="replace")
+        except (OSError, ValueError):
+            pass
 
 API = "http://127.0.0.1:11434"
 
@@ -37,7 +45,7 @@ MEMORY_ROOT = APP_HOME / ".agent-memory"
 REASONING_ROOT = APP_HOME / ".agent-reasoning"
 SESSIONS_ROOT = APP_HOME / ".agent-sessions"
 DEBUG_LOG = APP_HOME / ".agent-debug.log"
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 MEMORY_LIMIT = 200
 MEMORY_CHARS = 400
 MEMORY_INJECT = 60
@@ -1352,7 +1360,7 @@ class ProjectTools:
         self.read_files.pop(target, None)
         self.changed_files += 1
         self.last_diff = f"--- {path} -> {new_path}\n"
-        return tr(f"Файл перемещён: {path} → {new_path}. Резервная копия сохранена.",
+        return tr(f"Файл перемещён: {path} -> {new_path}. Резервная копия сохранена.",
                   f"File moved: {path} -> {new_path}. Backup saved.")
 
     def text_of(self, data, path):
@@ -1871,14 +1879,21 @@ def compression_needed(messages, settings):
     return estimate_tokens(messages) > int(limit * 0.75)
 
 
-def maybe_compress(messages, settings, project=None):
-    """Replace the oldest turns with one model-written summary so the chat keeps fitting in the context."""
+def maybe_compress(messages, settings, project=None, state=None):
+    """Replace the oldest turns with one model-written summary so the chat keeps fitting in the context.
+
+    `state` is a per-turn dict: once a pass stops freeing real space, further passes in the same
+    turn would only re-summarize the previous summary, so they are skipped.
+    """
+    if state is not None and state.get("stalled"):
+        return False
     if not compression_needed(messages, settings):
         return False
     split = tail_start(messages)
     head = messages[1:split]
     if len(head) < 2:
         return False
+    before = estimate_tokens(messages)
     transcript = "\n".join(
         f"{message.get('role')}: {clip(str(message.get('content') or ''), 700)}" for message in head)
     prompt = [
@@ -1902,6 +1917,8 @@ def maybe_compress(messages, settings, project=None):
         f"Сжатая память ранней части диалога (автоматически, {len(head)} сообщений):\n{summary}",
         f"Compressed memory of the earlier part of this chat (automatic, {len(head)} messages):\n{summary}")}
     messages[1:split] = [note]
+    if state is not None and estimate_tokens(messages) >= before * 0.9:
+        state["stalled"] = True
     if project is not None:
         project.log_reasoning(f"\n===== контекст сжат: {len(head)} сообщений -> summary =====\n{summary}\n")
     debug_log(f"compress: {len(head)} messages -> summary")
@@ -1982,10 +1999,11 @@ def run_turn(messages, project, settings, redraw=None):
     if verbosity not in VERBOSITY_VALUES:
         verbosity = "progress"
     thinking_shown = False
+    compress_state = {}
     total_steps = settings["steps"]
     for index in range(1, total_steps + 1):
         project.log_reasoning(f"\n===== {time.strftime('%H:%M:%S')} шаг =====\n")
-        if maybe_compress(messages, settings, project) and verbosity != "quiet":
+        if maybe_compress(messages, settings, project, compress_state) and verbosity != "quiet":
             say(style(tr("Контекст сжат: старые реплики заменены краткой памятью.",
                          "Context compressed: older messages were replaced with a short summary."), "dim"))
         if verbosity != "quiet":

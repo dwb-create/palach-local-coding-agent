@@ -11,6 +11,15 @@ The interface is Russian by default in the main repository; this copy ships
 with English as the default language. Both languages are fully supported and
 can be switched at any time (menu item 7 or the `/lang` chat command).
 
+## Fixed in 2.0.1
+
+- Context compression no longer summarizes its own summary. When a pass stops freeing real
+  space, the remaining steps of that turn skip it — a small context window used to spend a
+  model call on compression at every step.
+- Console output drops characters the Windows text codec cannot represent instead of
+  raising, so piping `palach.exe` into a file or another program survives any file content.
+- The Russian "file moved" answer uses a plain `->` arrow, like every other line.
+
 ## New in 2.0.0
 
 - Chats are saved per project and resume on the next start; `/clear` wipes them.
@@ -177,5 +186,5 @@ python -m unittest test_agent
 ```
 
 The suite covers tools, backups, sandboxing, settings, both languages, the
-terminal interface, the memory layer, saved dialogs, context compression and the
-new file tools. It never calls a real model.
+terminal interface, the memory layer, saved dialogs, context compression, the new
+file tools and console encoding. It never calls a real model.

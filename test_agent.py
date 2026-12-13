@@ -1,3 +1,4 @@
+import ast
 import base64
 import io
 import json
@@ -1982,6 +1983,33 @@ class ContextCompressionTests(unittest.TestCase):
             self.assertFalse(agent.maybe_compress(messages, self.settings, project))
         self.assertEqual(size, len(messages))
 
+    def test_a_summary_that_saves_nothing_stops_further_passes(self):
+        project = self.tools()
+        messages = [{"role": "system", "content": "base"}]
+        messages += [{"role": "user", "content": "а" * 8000}, {"role": "assistant", "content": "б" * 8000}]
+        messages += [{"role": "user", "content": "x"}] * 12
+        state = {}
+        with patch("agent.chat", return_value={"role": "assistant", "content": "в" * 15000}):
+            self.assertTrue(agent.maybe_compress(messages, self.settings, project, state))
+        self.assertTrue(state["stalled"])
+
+    def test_a_summary_that_frees_room_allows_the_next_pass(self):
+        project = self.tools()
+        messages = [{"role": "system", "content": "base"}]
+        messages += [{"role": "user", "content": "а" * 8000}, {"role": "assistant", "content": "б" * 8000}]
+        messages += [{"role": "user", "content": "x"}] * 12
+        state = {}
+        with patch("agent.chat", return_value={"role": "assistant", "content": "короткий итог"}):
+            self.assertTrue(agent.maybe_compress(messages, self.settings, project, state))
+        self.assertFalse(state.get("stalled", False))
+        self.assertLess(len(messages), 15)
+
+    def test_a_stalled_turn_never_calls_the_model_again(self):
+        project, messages = self.long_dialog()
+        with patch("agent.chat") as call:
+            self.assertFalse(agent.maybe_compress(messages, self.settings, project, {"stalled": True}))
+        call.assert_not_called()
+
     def test_turn_compresses_before_the_model_sees_the_dialog(self):
         project, messages = self.long_dialog()
         messages.append({"role": "user", "content": "продолжай"})
@@ -2321,6 +2349,48 @@ class TrayTests(unittest.TestCase):
     def test_tray_loop_is_not_started_on_other_systems(self):
         with patch.object(agent, "ctypes", None):
             self.assertFalse(agent.tray_ready())
+
+
+class ConsoleEncodingTests(unittest.TestCase):
+    def agent_source(self):
+        return Path(agent.__file__).read_text(encoding="utf-8")
+
+    def test_no_string_needs_a_richer_codec_than_cp1251(self):
+        offenders = set()
+        for node in ast.walk(ast.parse(self.agent_source())):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for char in node.value:
+                    try:
+                        char.encode("cp1251")
+                    except UnicodeEncodeError:
+                        offenders.add(char)
+        self.assertEqual(set(), offenders)
+
+    def test_streams_drop_instead_of_crashing(self):
+        if not hasattr(sys.stdout, "reconfigure"):
+            self.skipTest("stdout has no reconfigure")
+        self.assertIn(sys.stdout.errors, ("replace", "backslashreplace"))
+        self.assertIn(sys.stderr.errors, ("replace", "backslashreplace"))
+
+    def test_move_message_uses_plain_arrow(self):
+        box = tempfile.TemporaryDirectory()
+        self.addCleanup(box.cleanup)
+        root = Path(box.name)
+        for name, value in (("BACKUP_ROOT", root / "backups"),
+                            ("MEMORY_ROOT", root / "memory"),
+                            ("REASONING_ROOT", root / "reasoning")):
+            patcher = patch(f"agent.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        project_dir = root / "project"
+        project_dir.mkdir()
+        (project_dir / "a.txt").write_text("одна\n", encoding="utf-8")
+        project = agent.ProjectTools(project_dir, auto_approve=True)
+        project.read_file("a.txt")
+        with redirect_stdout(io.StringIO()):
+            message = project.move_file("a.txt", "b.txt")
+        self.assertIn("->", message)
+        self.assertNotIn("\u2192", message)
 
 
 if __name__ == "__main__":
