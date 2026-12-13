@@ -938,6 +938,9 @@ class LanguageTests(unittest.TestCase):
         memory = patch("agent.MEMORY_ROOT", self.root / "memory")
         memory.start()
         self.addCleanup(memory.stop)
+        sessions = patch("agent.SESSIONS_ROOT", self.root / "sessions")
+        sessions.start()
+        self.addCleanup(sessions.stop)
         self.addCleanup(self.reset_language)
 
     def reset_language(self):
@@ -1172,6 +1175,12 @@ class UiAndMemoryTests(unittest.TestCase):
         reasoning = patch("agent.REASONING_ROOT", self.root / "reasoning")
         reasoning.start()
         self.addCleanup(reasoning.stop)
+        backups = patch("agent.BACKUP_ROOT", self.root / "backups")
+        backups.start()
+        self.addCleanup(backups.stop)
+        sessions = patch("agent.SESSIONS_ROOT", self.root / "sessions")
+        sessions.start()
+        self.addCleanup(sessions.stop)
         self.memory_dir = self.root / "memory"
         self.project_dir = self.root / "project"
         self.project_dir.mkdir()
@@ -1711,6 +1720,607 @@ class ShippedLanguageTests(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("Menu", text)
         self.assertNotIn("Меню", text)
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        for name, value in (("SESSIONS_ROOT", self.root / "sessions"),
+                            ("MEMORY_ROOT", self.root / "memory"),
+                            ("BACKUP_ROOT", self.root / "backups"),
+                            ("REASONING_ROOT", self.root / "reasoning"),
+                            ("SETTINGS_PATH", self.root / "settings.json")):
+            patcher = patch(f"agent.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.project_dir = self.root / "project"
+        self.project_dir.mkdir()
+        self.settings = agent.DEFAULT_SETTINGS.copy()
+        self.settings["project"] = str(self.project_dir)
+
+    def tools(self):
+        return agent.ProjectTools(self.project_dir, auto_approve=True, verbosity="quiet")
+
+    def conversation(self, *pairs):
+        """Build a system + user/assistant conversation from flat texts or (question, answer) pairs."""
+        texts = []
+        for item in pairs:
+            texts.extend(item if isinstance(item, tuple) else [item])
+        messages = agent.build_messages(self.tools(), self.settings)
+        for index, content in enumerate(texts):
+            messages.append({"role": "user" if index % 2 == 0 else "assistant", "content": content})
+        return messages
+
+    def test_saved_dialog_returns_without_the_system_prompt(self):
+        agent.session_save(self.project_dir, self.settings,
+                           self.conversation(("сделай игру", "готово"), ("запусти", "запустил")))
+        restored = agent.session_load(self.project_dir)
+        self.assertEqual(["user", "assistant", "user", "assistant"], [item["role"] for item in restored])
+        self.assertEqual("сделай игру", restored[0]["content"])
+        self.assertEqual("запусти", restored[-2]["content"])
+
+    def test_saving_does_not_shorten_the_live_conversation(self):
+        long_answer = "ю" * (agent.SESSION_CLIP + 3000)
+        messages = self.conversation(("вопрос", long_answer))
+        agent.session_save(self.project_dir, self.settings, messages)
+        self.assertEqual(long_answer, messages[-1]["content"])
+        self.assertLessEqual(len(agent.session_load(self.project_dir)[-1]["content"]),
+                             agent.SESSION_CLIP + len("\n[...]"))
+
+    def test_saved_dialog_is_capped(self):
+        messages = self.conversation(*[("вопрос " + str(index), "ответ") for index in range(agent.SESSION_TURNS + 20)])
+        agent.session_save(self.project_dir, self.settings, messages)
+        self.assertEqual(agent.SESSION_TURNS, len(agent.session_load(self.project_dir)))
+
+    def test_empty_dialog_is_not_saved(self):
+        self.assertIsNone(agent.session_save(self.project_dir, self.settings,
+                                             agent.build_messages(self.tools(), self.settings)))
+        self.assertEqual([], agent.session_load(self.project_dir))
+
+    def test_broken_session_file_is_ignored(self):
+        agent.SESSIONS_ROOT.mkdir(parents=True, exist_ok=True)
+        agent.session_file_for(self.project_dir).write_text("{не json", encoding="utf-8")
+        self.assertEqual([], agent.session_load(self.project_dir))
+        self.assertEqual(0, agent.session_size(self.project_dir))
+
+    def test_each_project_has_its_own_dialog(self):
+        other = self.root / "other"
+        other.mkdir()
+        agent.session_save(self.project_dir, self.settings, self.conversation("а", "б"))
+        self.assertEqual([], agent.session_load(other))
+
+    def test_chat_session_resumes_and_autosaves(self):
+        agent.session_save(self.project_dir, self.settings, self.conversation("прошлый вопрос", "прошлый ответ"))
+        turns = []
+
+        def fake_turn(messages, project, settings, redraw=None):
+            turns.append(len(messages))
+            messages.append({"role": "assistant", "content": "новый ответ"})
+
+        output = io.StringIO()
+        with patch("agent.ensure_ollama", return_value={"models": [{"name": self.settings["model"]}]}), \
+                patch("agent.validate_model"), patch("agent.run_turn", side_effect=fake_turn), \
+                patch("builtins.input", side_effect=["дальше", "/menu"]), redirect_stdout(output):
+            agent.chat_session(self.settings)
+        text = output.getvalue()
+        self.assertIn("Продолжаю прошлый диалог", text)
+        self.assertEqual([4], turns)
+        saved = agent.session_load(self.project_dir)
+        self.assertEqual("новый ответ", saved[-1]["content"])
+        self.assertIn("Диалог: 4 реплик", self.chat_once(["/status", "/menu"]))
+
+    def chat_once(self, inputs):
+        output = io.StringIO()
+        with patch("agent.ensure_ollama", return_value={"models": [{"name": self.settings["model"]}]}), \
+                patch("agent.validate_model"), patch("agent.run_turn"), \
+                patch("builtins.input", side_effect=inputs), redirect_stdout(output):
+            agent.chat_session(self.settings)
+        return output.getvalue()
+
+    def test_clear_deletes_the_saved_dialog(self):
+        agent.session_save(self.project_dir, self.settings, self.conversation("а", "б"))
+        text = self.chat_once(["/clear", "/resume", "/menu"])
+        self.assertIn("сохранённая история удалена", text)
+        self.assertIn("Сохранённого диалога", text)
+        self.assertFalse(agent.session_file_for(self.project_dir).exists())
+
+    def test_resume_brings_back_the_saved_dialog(self):
+        agent.session_save(self.project_dir, self.settings,
+                           self.conversation("память о вчерашнем", "да"))
+        turns = []
+
+        def fake_turn(messages, project, settings, redraw=None):
+            turns.append(" | ".join(str(item.get("content", "")) for item in messages))
+            messages.append({"role": "assistant", "content": "новый ответ"})
+
+        output = io.StringIO()
+        with patch("agent.ensure_ollama", return_value={"models": [{"name": self.settings["model"]}]}), \
+                patch("agent.validate_model"), patch("agent.session_save"), \
+                patch("agent.run_turn", side_effect=fake_turn), \
+                patch("builtins.input", side_effect=["работай", "/resume", "ещё", "/menu"]), \
+                redirect_stdout(output):
+            agent.chat_session(self.settings)
+        text = output.getvalue()
+        self.assertIn("Вернул сохранённый диалог", text)
+        self.assertIn("память о вчерашнем", turns[0])
+        self.assertIn("работай", turns[0])
+        self.assertNotIn("работай", turns[1])
+        self.assertIn("ещё", turns[1])
+
+    def test_recent_projects_are_ordered_and_limited(self):
+        settings = agent.DEFAULT_SETTINGS.copy()
+        folders = []
+        for index in range(agent.RECENT_LIMIT + 4):
+            folder = self.root / f"p{index}"
+            folder.mkdir()
+            folders.append(folder)
+            agent.recent_touch(settings, folder)
+        self.assertEqual(agent.RECENT_LIMIT, len(settings["recent_projects"]))
+        self.assertEqual(str(folders[-1].resolve()), settings["recent_projects"][0])
+        agent.recent_touch(settings, folders[1])
+        self.assertEqual(str(folders[1].resolve()), settings["recent_projects"][0])
+        self.assertEqual(1, len([item for item in settings["recent_projects"]
+                                 if Path(item) == folders[1].resolve()]))
+
+    def test_recent_projects_are_offered_when_choosing_a_folder(self):
+        settings = agent.DEFAULT_SETTINGS.copy()
+        agent.recent_touch(settings, self.project_dir)
+        other = self.root / "other"
+        other.mkdir()
+        agent.recent_touch(settings, other)
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=["2", "0"]), redirect_stdout(output):
+            agent.choose_project(settings)
+        text = output.getvalue()
+        self.assertIn("Недавние папки", text)
+        self.assertIn("other", text)
+        self.assertIn("project", text)
+        self.assertEqual(str(self.project_dir.resolve()), settings["project"])
+
+    def test_recent_choice_falls_back_when_the_folder_is_gone(self):
+        settings = agent.DEFAULT_SETTINGS.copy()
+        ghost = self.root / "deleted"
+        settings["recent_projects"] = [str(ghost)]
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=[""]), redirect_stdout(output):
+            agent.choose_project(settings)
+        self.assertEqual("", settings["project"])
+        self.assertNotIn("Недавние папки", output.getvalue())
+
+    def test_new_settings_are_validated(self):
+        agent.SETTINGS_PATH.write_text(json.dumps(
+            {"custom_prompt": 12, "recent_projects": ["ok", 5]}), encoding="utf-8")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            settings = agent.load_settings()
+        self.assertEqual("", settings["custom_prompt"])
+        self.assertEqual([], settings["recent_projects"])
+        self.assertEqual(2, output.getvalue().count("Неверное значение настройки"))
+        agent.SETTINGS_PATH.write_text(json.dumps(
+            {"custom_prompt": "писать коротко", "recent_projects": [str(self.project_dir)]}), encoding="utf-8")
+        settings = agent.load_settings()
+        self.assertEqual("писать коротко", settings["custom_prompt"])
+        self.assertEqual([str(self.project_dir)], settings["recent_projects"])
+
+
+class ContextCompressionTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        for name, value in (("MEMORY_ROOT", self.root / "memory"),
+                            ("BACKUP_ROOT", self.root / "backups"),
+                            ("REASONING_ROOT", self.root / "reasoning")):
+            patcher = patch(f"agent.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.project_dir = self.root / "project"
+        self.project_dir.mkdir()
+        self.settings = agent.DEFAULT_SETTINGS.copy()
+        self.settings["context"] = 1024
+
+    def tools(self):
+        return agent.ProjectTools(self.project_dir, auto_approve=True, verbosity="full")
+
+    def long_dialog(self, rounds=12, size=4000):
+        project = self.tools()
+        messages = agent.build_messages(project, self.settings)
+        for index in range(rounds):
+            messages.append({"role": "user", "content": f"задача {index}: " + "а" * size})
+            messages.append({"role": "assistant", "content": f"сделано {index}: " + "б" * size})
+        return project, messages
+
+    def test_estimate_tokens_tracks_the_text_size(self):
+        small = agent.estimate_tokens([{"role": "user", "content": "x" * 40}])
+        big = agent.estimate_tokens([{"role": "user", "content": "x" * 4000}])
+        self.assertEqual(14, small)
+        self.assertLess(small, big)
+        call = {"function": {"name": "read_file", "arguments": {"path": "a.txt"}}}
+        plain = agent.estimate_tokens([{"role": "assistant", "content": ""}])
+        with_call = agent.estimate_tokens([{"role": "assistant", "content": "", "tool_calls": [call]}])
+        self.assertLess(plain, with_call)
+
+    def test_tail_split_keeps_tool_results_with_their_call(self):
+        messages = [{"role": "system", "content": "base"}]
+        messages += [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}] * 10
+        messages += [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_file"}}]},
+                     {"role": "tool", "content": "data"}, {"role": "tool", "content": "more"}]
+        start = agent.tail_start(messages)
+        self.assertNotEqual("tool", messages[start]["role"])
+        self.assertLessEqual(len(messages) - start, 8)
+
+    def test_short_dialog_is_left_alone(self):
+        project, messages = self.long_dialog(rounds=2, size=40)
+        with patch("agent.chat") as call:
+            self.assertFalse(agent.maybe_compress(messages, self.settings, project))
+        call.assert_not_called()
+
+    def test_old_turns_become_one_summary(self):
+        project, messages = self.long_dialog()
+        before = len(messages)
+        with patch("agent.chat", return_value={"role": "assistant", "content": "- пользователь делал игру"}) as call:
+            self.assertTrue(agent.maybe_compress(messages, self.settings, project))
+        self.assertLess(len(messages), before)
+        self.assertEqual("system", messages[0]["role"])
+        self.assertIn("Сжатая память", messages[1]["content"])
+        self.assertIn("- пользователь делал игру", messages[1]["content"])
+        self.assertEqual(f"сделано {11}: " + "б" * 4000, messages[-1]["content"])
+        self.assertIn("задача 0", call.call_args.args[0][1]["content"])
+        self.assertIn("задача 5", call.call_args.args[0][1]["content"])
+        self.assertNotIn("задача 11", call.call_args.args[0][1]["content"])
+        self.assertIn("контекст сжат", project.reasoning_file.read_text(encoding="utf-8"))
+
+    def test_summary_failure_keeps_the_dialog_usable(self):
+        project, messages = self.long_dialog()
+        size = len(messages)
+        with patch("agent.chat", side_effect=OSError("сервер молчит")):
+            self.assertFalse(agent.maybe_compress(messages, self.settings, project))
+        self.assertEqual(size, len(messages))
+        with patch("agent.chat", return_value={"role": "assistant", "content": "  "}):
+            self.assertFalse(agent.maybe_compress(messages, self.settings, project))
+        self.assertEqual(size, len(messages))
+
+    def test_turn_compresses_before_the_model_sees_the_dialog(self):
+        project, messages = self.long_dialog()
+        messages.append({"role": "user", "content": "продолжай"})
+        seen = []
+
+        def fake_chat(payload, settings, allow_tools=True, dry_run=False):
+            seen.append(len(payload))
+            if not allow_tools:
+                return {"role": "assistant", "content": "- краткая память"}
+            return {"role": "assistant", "content": "готово"}
+
+        output = io.StringIO()
+        with patch("agent.chat", side_effect=fake_chat), redirect_stdout(output):
+            agent.run_turn(messages, project, self.settings)
+        text = output.getvalue()
+        self.assertIn("Контекст сжат", text)
+        self.assertIn("Шаг 1/12", text)
+        self.assertLess(seen[-1], 20)
+        self.assertIn("- краткая память", messages[1]["content"])
+
+    def test_quiet_mode_still_compresses_but_stays_silent(self):
+        project, messages = self.long_dialog()
+        settings = dict(self.settings, verbosity="quiet")
+        output = io.StringIO()
+        with patch("agent.chat", return_value={"role": "assistant", "content": "- память"}), redirect_stdout(output):
+            agent.maybe_compress(messages, settings, project)
+        self.assertIn("Сжатая память", messages[1]["content"])
+        self.assertEqual("", output.getvalue())
+
+
+class FileToolTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        for name, value in (("BACKUP_ROOT", self.root / "backups"),
+                            ("MEMORY_ROOT", self.root / "memory"),
+                            ("REASONING_ROOT", self.root / "reasoning")):
+            patcher = patch(f"agent.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.project_dir = self.root / "project"
+        (self.project_dir / "sub").mkdir(parents=True)
+        (self.project_dir / "note.txt").write_text("первая\n", encoding="utf-8")
+        (self.project_dir / "flat.txt").write_text("без переноса", encoding="utf-8")
+        (self.project_dir / "bin.dat").write_bytes(b"\xff\xfe\x01")
+
+    def tools(self, auto_approve=True):
+        return agent.ProjectTools(self.project_dir, auto_approve=auto_approve, verbosity="quiet")
+
+    def test_append_writes_at_the_end_and_keeps_a_backup(self):
+        project = self.tools()
+        project.read_file("note.txt")
+        result = project.execute("append_file", {"path": "note.txt", "content": "вторая\n"})
+        self.assertIn("записан", result)
+        self.assertEqual("первая\nвторая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+        self.assertIn("+вторая", project.last_diff)
+        self.assertIn("Изменение отменено", project.undo_last_change())
+        self.assertEqual("первая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+
+    def test_append_adds_the_missing_newline_itself(self):
+        project = self.tools()
+        project.read_file("flat.txt")
+        project.append_file("flat.txt", "продолжение")
+        self.assertEqual("без переноса\nпродолжение", (self.project_dir / "flat.txt").read_text(encoding="utf-8"))
+
+    def test_append_requires_reading_the_file_first(self):
+        project = self.tools()
+        self.assertIn("Ошибка", project.execute("append_file", {"path": "note.txt", "content": "текст"}))
+        self.assertEqual("первая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+        self.assertIn("Ошибка", project.execute("append_file", {"path": "note.txt", "content": "   "}))
+        self.assertIn("Ошибка", project.execute("append_file", {"path": "ghost.txt", "content": "текст"}))
+        self.assertIn("Ошибка", project.execute("append_file", {"path": "sub", "content": "текст"}))
+
+    def test_append_can_be_refused(self):
+        project = self.tools(auto_approve=False)
+        project.read_file("note.txt")
+        with patch("builtins.input", return_value="нет"), redirect_stdout(io.StringIO()):
+            result = project.append_file("note.txt", "вторая\n")
+        self.assertIn("отклонил", result)
+        self.assertEqual("первая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+
+    def test_delete_removes_and_undo_returns_the_file(self):
+        project = self.tools()
+        self.assertIn("Файл удалён", project.delete_file("note.txt"))
+        self.assertFalse((self.project_dir / "note.txt").exists())
+        self.assertIn("файл возвращён", project.undo_last_change())
+        self.assertEqual("первая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+
+    def test_delete_needs_confirmation_outside_auto_mode(self):
+        project = self.tools(auto_approve=False)
+        with patch("builtins.input", return_value="нет"), redirect_stdout(io.StringIO()):
+            self.assertIn("отклонил удаление", project.delete_file("note.txt"))
+        self.assertTrue((self.project_dir / "note.txt").exists())
+        with patch("builtins.input", return_value="да"), redirect_stdout(io.StringIO()):
+            self.assertIn("Файл удалён", project.delete_file("note.txt"))
+        self.assertFalse((self.project_dir / "note.txt").exists())
+
+    def test_delete_refuses_folders_root_and_missing_files(self):
+        project = self.tools()
+        self.assertIn("Ошибка", project.execute("delete_file", {"path": "sub"}))
+        self.assertIn("Ошибка", project.execute("delete_file", {"path": "."}))
+        self.assertIn("Ошибка", project.execute("delete_file", {"path": "../outside.txt"}))
+        self.assertIn("уже нет", project.delete_file("ghost.txt"))
+        self.assertTrue((self.project_dir / "sub").is_dir())
+
+    def test_delete_and_undo_keep_binary_bytes(self):
+        project = self.tools()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertIn("Файл удалён", project.delete_file("bin.dat"))
+        self.assertIn("не текстовый", output.getvalue())
+        project.undo_last_change()
+        self.assertEqual(b"\xff\xfe\x01", (self.project_dir / "bin.dat").read_bytes())
+
+    def test_move_renames_and_undo_moves_back(self):
+        project = self.tools()
+        self.assertIn("перемещён", project.move_file("note.txt", "sub/note.txt"))
+        self.assertFalse((self.project_dir / "note.txt").exists())
+        self.assertEqual("первая\n", (self.project_dir / "sub" / "note.txt").read_text(encoding="utf-8"))
+        self.assertIn("снова", project.undo_last_change())
+        self.assertEqual("первая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+        self.assertFalse((self.project_dir / "sub" / "note.txt").exists())
+
+    def test_move_requires_a_free_name_and_a_real_source(self):
+        project = self.tools()
+        self.assertIn("Ошибка", project.execute("move_file", {"path": "ghost.txt", "new_path": "x.txt"}))
+        self.assertIn("Ошибка", project.execute("move_file", {"path": "note.txt", "new_path": "bin.dat"}))
+        self.assertIn("Ошибка", project.execute("move_file", {"path": "sub", "new_path": "x.txt"}))
+        self.assertIn("Ошибка", project.execute("move_file", {"path": "note.txt", "new_path": "../out.txt"}))
+        self.assertTrue((self.project_dir / "note.txt").exists())
+
+    def test_move_can_be_refused(self):
+        project = self.tools(auto_approve=False)
+        with patch("builtins.input", return_value="нет"), redirect_stdout(io.StringIO()):
+            self.assertIn("отклонил перемещение", project.move_file("note.txt", "other.txt"))
+        self.assertTrue((self.project_dir / "note.txt").exists())
+        self.assertFalse((self.project_dir / "other.txt").exists())
+
+    def test_undo_stops_when_the_project_was_touched_by_hand(self):
+        project = self.tools()
+        project.delete_file("note.txt")
+        (self.project_dir / "note.txt").write_text("кто-то другой\n", encoding="utf-8")
+        self.assertIn("остановлена", project.undo_last_change())
+        self.assertEqual("кто-то другой\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+        project2 = self.tools()
+        project2.move_file("flat.txt", "moved.txt")
+        (self.project_dir / "moved.txt").write_text("правено руками\n", encoding="utf-8")
+        self.assertIn("остановлена", project2.undo_last_change())
+
+    def test_backup_records_carry_the_operation(self):
+        project = self.tools()
+        project.delete_file("note.txt")
+        records = [json.loads(item.read_text(encoding="utf-8")) for item in
+                   sorted(Path(agent.BACKUP_ROOT).glob("**/*.json"))]
+        self.assertEqual(["delete"], [record["op"] for record in records])
+        project2 = self.tools()
+        project2.move_file("flat.txt", "moved.txt")
+        records = [json.loads(item.read_text(encoding="utf-8")) for item in
+                   sorted(Path(agent.BACKUP_ROOT).glob("**/*.json")) if "moved_from" in item.read_text(encoding="utf-8")]
+        self.assertEqual(["flat.txt"], [record["moved_from"] for record in records])
+
+    def test_write_backups_still_undo_after_the_new_record_format(self):
+        project = self.tools()
+        project.read_file("note.txt")
+        project.write_file("note.txt", "первая\nвторая\n")
+        backup = sorted(Path(agent.BACKUP_ROOT).glob("**/*.json"), reverse=True)[0]
+        record = json.loads(backup.read_text(encoding="utf-8"))
+        record.pop("op")
+        backup.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        self.assertIn("Изменение отменено", project.undo_last_change())
+        self.assertEqual("первая\n", (self.project_dir / "note.txt").read_text(encoding="utf-8"))
+
+    def test_new_tools_are_offered_to_the_model(self):
+        names = {item["function"]["name"] for item in agent.TOOLS}
+        self.assertTrue({"append_file", "delete_file", "move_file"} <= names)
+        self.assertTrue({"append_file", "delete_file", "move_file"} <= agent.TOOL_NAMES)
+        for item in agent.TOOLS:
+            if item["function"]["name"] in ("append_file", "delete_file", "move_file"):
+                self.assertTrue(item["function"]["parameters"]["required"])
+
+    def test_tool_calls_survive_the_normalizer(self):
+        message = agent.normalize_tool_call({"role": "assistant", "content":
+                                            '{"name":"delete_file","arguments":{"path":"note.txt"}}'})
+        self.assertEqual("delete_file", message["tool_calls"][0]["function"]["name"])
+
+
+class ChatCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        for name, value in (("SESSIONS_ROOT", self.root / "sessions"),
+                            ("MEMORY_ROOT", self.root / "memory"),
+                            ("BACKUP_ROOT", self.root / "backups"),
+                            ("REASONING_ROOT", self.root / "reasoning"),
+                            ("SETTINGS_PATH", self.root / "settings.json")):
+            patcher = patch(f"agent.{name}", value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.project_dir = self.root / "project"
+        self.project_dir.mkdir()
+        (self.project_dir / "note.txt").write_text("первая\n", encoding="utf-8")
+        self.settings = agent.DEFAULT_SETTINGS.copy()
+        self.settings["project"] = str(self.project_dir)
+        self.turns = []
+        self.projects = []
+
+    def fake_turn(self, messages, project, settings, redraw=None):
+        self.turns.append(" ".join(str(item.get("content", "")) for item in messages))
+        self.projects.append(project)
+        messages.append({"role": "assistant", "content": "сделал"})
+
+    def chat(self, inputs, auto_approve=True, turn=None):
+        self.settings["auto_approve"] = auto_approve
+        output = io.StringIO()
+        with patch("agent.ensure_ollama", return_value={"models": [{"name": self.settings["model"]}]}), \
+                patch("agent.validate_model"), \
+                patch("agent.run_turn", side_effect=turn or self.fake_turn), \
+                patch("builtins.input", side_effect=inputs), redirect_stdout(output):
+            agent.chat_session(self.settings)
+        return output.getvalue()
+
+    def test_retry_repeats_the_last_request(self):
+        text = self.chat(["сделай файл", "/retry", "/menu"])
+        self.assertIn("Повторяю запрос", text)
+        self.assertEqual(2, len(self.turns))
+        self.assertIn("сделай файл", self.turns[1])
+        self.assertNotIn("сделал", self.turns[1])
+
+    def test_retry_without_a_previous_request_says_so(self):
+        text = self.chat(["/retry", "/menu"])
+        self.assertIn("Повторять нечего", text)
+        self.assertEqual([], self.turns)
+
+    def test_diff_shows_the_last_change(self):
+        self.assertIn("не менял файлы", self.chat(["/diff", "/menu"]))
+
+        def turn(messages, project, settings, redraw=None):
+            project.read_file("note.txt")
+            project.write_file("note.txt", "первая\nвторая\n")
+
+        self.assertIn("+вторая", self.chat(["поправь note.txt", "/diff", "/menu"], turn=turn))
+
+    def test_status_reports_the_context_usage(self):
+        text = self.chat(["работай", "/status", "/menu"])
+        self.assertIn("контекст ~", text)
+        self.assertIn("Диалог: 2 реплик", text)
+
+    def test_prompt_command_saves_custom_text(self):
+        text = self.chat(["/prompt", "1", "всегда отвечай по-деловому", "0", "/status", "/menu"])
+        self.assertIn("Настройка сохранена", text)
+        self.assertEqual("всегда отвечай по-деловому", self.settings["custom_prompt"])
+        saved = json.loads(agent.SETTINGS_PATH.read_text(encoding="utf-8"))
+        self.assertEqual("всегда отвечай по-деловому", saved["custom_prompt"])
+        self.assertIn("Свой текст", text)
+
+    def test_prompt_command_appends_and_clears(self):
+        self.settings["custom_prompt"] = "первая строка"
+        self.chat(["/prompt", "2", "вторая строка", "3", "0", "/menu"])
+        self.assertEqual("первая строка", self.settings["custom_prompt"])
+        self.chat(["/prompt", "4", "0", "/menu"])
+        self.assertEqual("", self.settings["custom_prompt"])
+
+    def test_custom_prompt_reaches_the_model(self):
+        self.settings["custom_prompt"] = "называй пользователя боссом"
+        self.chat(["привет", "/menu"])
+        self.assertIn("называй пользователя боссом", self.turns[0])
+
+    def test_custom_prompt_is_editable_from_advanced_settings(self):
+        output = io.StringIO()
+        with patch("builtins.input", side_effect=["5", "8", "1", "писать коротко", "0", "0", "0"]), redirect_stdout(output):
+            self.assertEqual(0, agent.main())
+        self.assertEqual("писать коротко", json.loads(agent.SETTINGS_PATH.read_text(encoding="utf-8"))["custom_prompt"])
+        self.assertIn("Свой текст в системном промте: задан", output.getvalue())
+
+    def test_custom_prompt_is_cut_to_the_limit(self):
+        settings = agent.DEFAULT_SETTINGS.copy()
+        with patch("builtins.input", side_effect=["1", "ы" * 6000, "0"]), redirect_stdout(io.StringIO()):
+            agent.edit_custom_prompt(settings)
+        self.assertEqual(agent.CUSTOM_PROMPT_LIMIT, len(settings["custom_prompt"]))
+
+
+class TrayTests(unittest.TestCase):
+    def test_tray_is_refused_off_windows(self):
+        output = io.StringIO()
+        with patch.object(agent, "tray_ready", return_value=False), redirect_stdout(output):
+            self.assertFalse(agent.minimize_to_tray())
+        self.assertIn("Трей доступен только в Windows", output.getvalue())
+
+    def test_tray_reports_a_windows_api_failure(self):
+        output = io.StringIO()
+        with patch.object(agent, "tray_ready", return_value=True), \
+            patch.object(agent, "win_dlls", side_effect=OSError("нет shell32")), redirect_stdout(output):
+            self.assertFalse(agent.minimize_to_tray())
+        self.assertIn("Не удалось обратиться к Windows", output.getvalue())
+
+    def test_tray_failure_when_the_window_thread_dies(self):
+        output = io.StringIO()
+        state = {"thread": None, "quit": False}
+
+        class DeadThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                state["thread"] = self
+
+            def is_alive(self):
+                return False
+
+        with patch.object(agent, "tray_ready", return_value=True), \
+                patch.object(agent, "win_dlls", return_value=(None, None, None)), \
+                patch.object(agent, "TRAY", state), \
+                patch.object(agent.threading, "Thread", DeadThread), \
+                patch.object(agent.time, "sleep"), redirect_stdout(output):
+            self.assertFalse(agent.minimize_to_tray())
+        self.assertIn("Не удалось поместить значок", output.getvalue())
+        self.assertIsNone(state["thread"])
+
+    def test_second_call_reports_the_existing_icon(self):
+        output = io.StringIO()
+        with patch.object(agent, "tray_ready", return_value=True), \
+                patch.object(agent, "TRAY", {"thread": type("Alive", (), {"is_alive": lambda self: True})(),
+                                             "quit": False}), redirect_stdout(output):
+            self.assertTrue(agent.minimize_to_tray())
+        self.assertIn("уже висит", output.getvalue())
+
+    def test_menu_and_command_use_the_tray(self):
+        called = []
+        with patch("builtins.input", side_effect=["9", "0"]), \
+            patch.object(agent, "minimize_to_tray", side_effect=lambda: called.append(1) or True), \
+            redirect_stdout(io.StringIO()):
+            self.assertEqual(0, agent.main())
+        self.assertEqual([1], called)
+
+    def test_tray_loop_is_not_started_on_other_systems(self):
+        with patch.object(agent, "ctypes", None):
+            self.assertFalse(agent.tray_ready())
 
 
 if __name__ == "__main__":
