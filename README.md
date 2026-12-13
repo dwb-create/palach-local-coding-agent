@@ -1,5 +1,7 @@
 # PALACH — local coding agent
 
+<img src="https://github.com/dwb-create/palach-local-coding-agent/raw/main/assets/palach-mascot.png" alt="PALACH mascot" width="140">
+
 A terminal coding agent that runs entirely on your own computer. It talks to a
 local [Ollama](https://ollama.com) model, reads and edits project files, runs
 commands, and keeps notes about the project in a memory file. No cloud APIs,
