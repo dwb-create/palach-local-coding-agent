@@ -19,6 +19,17 @@ can be switched at any time (menu item 7 or the `/lang` chat command).
 Optional: Docker, for running commands inside a sandbox. Without Docker,
 confirmed commands run directly on your computer.
 
+## Windows executable
+
+The Releases page ships `palach-windows.zip`: a self-contained `palach.exe`
+that needs no Python install, plus this README. [Ollama](https://ollama.com)
+is still required. Unpack the archive into its own folder and double-click
+`palach.exe` — `settings.json`, `.agent-memory` and `.agent-backups` are
+created next to the exe, so keep the folder writable. Because the build is
+unsigned, Windows SmartScreen may warn on first run: press "More info", then
+"Run anyway". Antivirus heuristics can also flag PyInstaller archives; an
+on-demand scan of the folder clears this if it happens.
+
 ## Start
 
 Double-click `start.bat`, or run:

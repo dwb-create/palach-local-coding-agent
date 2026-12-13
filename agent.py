@@ -24,10 +24,17 @@ else:
 
 
 API = "http://127.0.0.1:11434"
-SETTINGS_PATH = Path(__file__).resolve().with_name("settings.json")
-BACKUP_ROOT = Path(__file__).resolve().with_name(".agent-backups")
-MEMORY_ROOT = Path(__file__).resolve().with_name(".agent-memory")
-DEBUG_LOG = Path(__file__).resolve().with_name(".agent-debug.log")
+
+if getattr(sys, "frozen", False):
+    # A packaged .exe must keep its data next to the binary, not in the PyInstaller temp folder.
+    APP_HOME = Path(sys.executable).resolve().parent
+else:
+    APP_HOME = Path(__file__).resolve().parent
+
+SETTINGS_PATH = APP_HOME / "settings.json"
+BACKUP_ROOT = APP_HOME / ".agent-backups"
+MEMORY_ROOT = APP_HOME / ".agent-memory"
+DEBUG_LOG = APP_HOME / ".agent-debug.log"
 MEMORY_LIMIT = 200
 MEMORY_CHARS = 400
 MEMORY_INJECT = 60
