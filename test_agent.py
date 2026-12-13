@@ -1415,7 +1415,9 @@ class UiAndMemoryTests(unittest.TestCase):
             self.assertIn("Итоговый ответ.", text)
             log = project.reasoning_file.read_text(encoding="utf-8")
             self.assertIn("Сейчас всё обдумаю и исправлю.", log)
+            self.assertIn(">> memory_read", log)
             self.assertIn("[memory_read]", log)
+            self.assertIn("Итоговый ответ.", log)
 
     def test_showing_code_on_request_stays_in_chat(self):
         code_message = {"role": "assistant", "content": "Вот код:\n```python\nprint(1)\n```"}

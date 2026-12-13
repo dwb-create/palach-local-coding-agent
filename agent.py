@@ -1527,8 +1527,10 @@ def run_turn(messages, project, settings, redraw=None):
                 except json.JSONDecodeError:
                     arguments = None
             say(tool_label(name, arguments))
+            args_text = json.dumps(arguments, ensure_ascii=False, default=str) if isinstance(arguments, dict) else str(arguments)
+            project.log_reasoning(f">> {name} {clip(args_text, MAX_TOOL_OUTPUT)}\n")
             result = str(project.execute(name, arguments))
-            project.log_reasoning(f"\n[{name}] {clip(result, 2000)}\n")
+            project.log_reasoning(f"\n[{name}] {clip(result, 6000)}\n")
             messages.append({"role": "tool", "tool_name": name, "content": result})
             first, _, rest = result.partition("\n")
             failed = first.startswith(("Ошибка", "Error", "Доступ", "Access"))
