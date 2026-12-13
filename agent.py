@@ -1192,18 +1192,22 @@ class ProjectTools:
         if not confirm(tr("Запустить команду?", "Run the command?")):
             return tr("Пользователь отклонил запуск команды.", "User rejected the command.")
         with tempfile.TemporaryFile() as output:
+            proc = subprocess.Popen(
+                [executable, *arguments[1:]],
+                cwd=self.root,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+            )
             try:
-                result = subprocess.run(
-                    [executable, *arguments[1:]],
-                    cwd=self.root,
-                    stdin=subprocess.DEVNULL,
-                    stdout=output,
-                    stderr=subprocess.STDOUT,
-                    timeout=60,
-                    check=False,
-                )
-                status = tr(f"Код завершения: {result.returncode}", f"Exit code: {result.returncode}")
+                code = proc.wait(timeout=60)
+                status = tr(f"Код завершения: {code}", f"Exit code: {code}")
             except subprocess.TimeoutExpired:
+                if not self.auto_approve and confirm(tr("Команда всё ещё работает. Оставить её запущенной?",
+                                                        "The command is still running. Leave it running?")):
+                    return tr("Команда оставлена запущенной: окно приложения открыто, вывод не читается.",
+                              "The command was left running: its window stays open, output was not read.")
+                proc.kill()
                 status = tr("Время ожидания команды истекло (60 секунд).", "Command timed out (60 seconds).")
             output.seek(0)
             data = output.read(MAX_TOOL_OUTPUT + 1)

@@ -533,6 +533,33 @@ class BackupAndSandboxTests(unittest.TestCase):
         self.assertIn("Код завершения: 0", result)
         self.assertIn("host test", result)
 
+    def fake_timeout_proc(self):
+        proc = unittest.mock.Mock()
+        proc.wait.side_effect = subprocess.TimeoutExpired(["python"], 60)
+        return proc
+
+    def test_timeout_can_leave_command_running(self):
+        def which(name):
+            return None if name == "docker" else sys.executable
+
+        proc = self.fake_timeout_proc()
+        with patch("agent.shutil.which", side_effect=which), patch("agent.subprocess.Popen", return_value=proc):
+            with patch("builtins.input", side_effect=["да", "да"]), redirect_stdout(io.StringIO()):
+                result = self.tools.run_command([sys.executable, "-c", "pass"])
+        self.assertIn("оставлена запущенной", result)
+        proc.kill.assert_not_called()
+
+    def test_timeout_kills_command_when_user_declines(self):
+        def which(name):
+            return None if name == "docker" else sys.executable
+
+        proc = self.fake_timeout_proc()
+        with patch("agent.shutil.which", side_effect=which), patch("agent.subprocess.Popen", return_value=proc):
+            with patch("builtins.input", side_effect=["да", "нет"]), redirect_stdout(io.StringIO()):
+                result = self.tools.run_command([sys.executable, "-c", "pass"])
+        self.assertIn("истекло", result)
+        proc.kill.assert_called_once()
+
     def test_docker_uses_offline_temporary_copy_without_pulling(self):
         path = self.root / "sample.txt"
         path.write_text("original", encoding="utf-8")
